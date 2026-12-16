@@ -423,16 +423,24 @@ func (s *Service) classGetterWithAuthzFunc(ctx context.Context, principal *model
 		classTenantName := name + "#" + tenant
 		class, ok := authorizedCollections[classTenantName]
 		if !ok {
-			found := s.schemaManager.ReadOnlyClass(name)
 			resources := authorization.CollectionsData(name)
-			if classTenant := schemaEnt.EffectiveTenant(found, tenant); classTenant != "" {
-				resources = authorization.ShardsData(name, classTenant)
+			if tenant != "" {
+				resources = authorization.ShardsData(name, tenant)
 			}
 			// having data access is enough for querying as we dont leak any info from the collection config that you cannot get via data access anyways
 			if err := s.authorizer.Authorize(ctx, principal, authorization.READ, resources...); err != nil {
 				return nil, err
 			}
-			class = found
+			class = s.schemaManager.ReadOnlyClass(name)
+			// Storage ignores the tenant of a collection without multi-tenancy
+			// and reads all of it, e.g. as a reference target. The check
+			// follows the class lookup so that a role without read_data on the
+			// tenant cannot learn whether the collection exists.
+			if tenant != "" && class != nil && !schemaEnt.MultiTenancyEnabled(class) {
+				if err := s.authorizer.Authorize(ctx, principal, authorization.READ, authorization.CollectionsData(name)...); err != nil {
+					return nil, err
+				}
+			}
 			authorizedCollections[classTenantName] = class
 		}
 		if class == nil {

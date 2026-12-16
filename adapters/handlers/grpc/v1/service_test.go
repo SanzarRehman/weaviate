@@ -37,32 +37,38 @@ import (
 func TestClassGetterWithAuthzFuncMemoization(t *testing.T) {
 	principal := &models.Principal{}
 
+	multiTenant := &models.MultiTenancyConfig{Enabled: true}
 	tests := []struct {
 		name              string
 		tenant            string
-		class             string
-		expectedResources []string
+		mtConfig          *models.MultiTenancyConfig
+		expectedResources [][]string
 	}{
 		{
 			name:              "without tenant authorizes collection data",
 			tenant:            "",
-			class:             "Foo",
-			expectedResources: authorization.CollectionsData("Foo"),
+			expectedResources: [][]string{authorization.CollectionsData("Foo")},
 		},
 		{
 			name:              "with tenant authorizes shard data",
 			tenant:            "tenant1",
-			class:             "Foo",
-			expectedResources: authorization.ShardsData("Foo", "tenant1"),
+			mtConfig:          multiTenant,
+			expectedResources: [][]string{authorization.ShardsData("Foo", "tenant1")},
+		},
+		{
+			name:   "with tenant on a collection without multi-tenancy also authorizes collection data",
+			tenant: "tenant1",
+			expectedResources: [][]string{
+				authorization.ShardsData("Foo", "tenant1"),
+				authorization.CollectionsData("Foo"),
+			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reader := schema.NewMockSchemaReader(t)
-			reader.On("ReadOnlyClass", tt.class).Return(&models.Class{
-				Class: tt.class, MultiTenancyConfig: &models.MultiTenancyConfig{Enabled: true},
-			})
+			reader.On("ReadOnlyClass", "Foo").Return(&models.Class{Class: "Foo", MultiTenancyConfig: tt.mtConfig})
 			authorizer := authMocks.NewMockAuthorizer()
 			s := &Service{
 				schemaManager: &schema.Manager{SchemaReader: reader},
@@ -72,15 +78,17 @@ func TestClassGetterWithAuthzFuncMemoization(t *testing.T) {
 			getter := s.classGetterWithAuthzFunc(context.Background(), principal, tt.tenant)
 
 			for range 2 {
-				class, err := getter(tt.class)
+				class, err := getter("Foo")
 				require.NoError(t, err)
-				require.Equal(t, tt.class, class.Class)
+				require.Equal(t, "Foo", class.Class)
 			}
 
 			// second call hits the memo, so the class is authorized exactly once
-			require.Equal(t, []authMocks.AuthZReq{
-				{Principal: principal, Verb: authorization.READ, Resources: tt.expectedResources},
-			}, authorizer.Calls())
+			var expected []authMocks.AuthZReq
+			for _, resources := range tt.expectedResources {
+				expected = append(expected, authMocks.AuthZReq{Principal: principal, Verb: authorization.READ, Resources: resources})
+			}
+			require.Equal(t, expected, authorizer.Calls())
 		})
 	}
 }
@@ -88,7 +96,6 @@ func TestClassGetterWithAuthzFuncMemoization(t *testing.T) {
 func TestClassGetterWithAuthzFuncDoesNotMemoizeDenied(t *testing.T) {
 	principal := &models.Principal{}
 	reader := schema.NewMockSchemaReader(t)
-	reader.On("ReadOnlyClass", "Foo").Return(&models.Class{Class: "Foo"})
 	authorizer := authMocks.NewMockAuthorizer()
 	authorizer.SetErr(errors.New("denied"))
 	s := &Service{
@@ -106,8 +113,8 @@ func TestClassGetterWithAuthzFuncDoesNotMemoizeDenied(t *testing.T) {
 	require.Len(t, authorizer.Calls(), 2)
 }
 
-// The resource authorized for a class is the scope it is read with: a
-// single-tenant class is read without the request tenant.
+// A request tenant is always authorized first; a single-tenant class read
+// with one also needs read on all its data.
 func TestClassGetterWithAuthzFuncTenantScope(t *testing.T) {
 	principal := &models.Principal{}
 	denied := errors.New("denied")
@@ -119,49 +126,51 @@ func TestClassGetterWithAuthzFuncTenantScope(t *testing.T) {
 		tenant        string
 		class         *models.Class
 		authzErr      error
-		wantResources []string
+		wantResources [][]string
 		wantErr       string
 	}{
 		{
 			name: "single-tenant class with a tenant authorizes all its data", tenant: "t1",
-			class: singleTenant, wantResources: authorization.CollectionsData("Foo"),
+			class: singleTenant, wantResources: [][]string{authorization.ShardsData("Foo", "t1"), authorization.CollectionsData("Foo")},
 		},
 		{
 			name: "multi-tenant class with a tenant authorizes the tenant's data", tenant: "t1",
-			class: multiTenant, wantResources: authorization.ShardsData("Foo", "t1"),
+			class: multiTenant, wantResources: [][]string{authorization.ShardsData("Foo", "t1")},
 		},
 		{
 			name: "unknown class with a tenant authorizes the tenant's data", tenant: "t1",
-			wantResources: authorization.ShardsData("Foo", "t1"), wantErr: "could not find class Foo",
+			wantResources: [][]string{authorization.ShardsData("Foo", "t1")}, wantErr: "could not find class Foo",
 		},
 		{
 			name:  "single-tenant class without a tenant authorizes all its data",
-			class: singleTenant, wantResources: authorization.CollectionsData("Foo"),
+			class: singleTenant, wantResources: [][]string{authorization.CollectionsData("Foo")},
 		},
 		{
 			name:  "multi-tenant class without a tenant authorizes all its data",
-			class: multiTenant, wantResources: authorization.CollectionsData("Foo"),
+			class: multiTenant, wantResources: [][]string{authorization.CollectionsData("Foo")},
 		},
 		{
 			name: "denied single-tenant class", tenant: "t1", class: singleTenant, authzErr: denied,
-			wantResources: authorization.CollectionsData("Foo"), wantErr: "denied",
+			wantResources: [][]string{authorization.ShardsData("Foo", "t1")}, wantErr: "denied",
 		},
 		{
 			name: "denied multi-tenant class", tenant: "t1", class: multiTenant, authzErr: denied,
-			wantResources: authorization.ShardsData("Foo", "t1"), wantErr: "denied",
+			wantResources: [][]string{authorization.ShardsData("Foo", "t1")}, wantErr: "denied",
 		},
 		{
 			name: "denied unknown class", tenant: "t1", authzErr: denied,
-			wantResources: authorization.ShardsData("Foo", "t1"), wantErr: "denied",
+			wantResources: [][]string{authorization.ShardsData("Foo", "t1")}, wantErr: "denied",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reader := schema.NewMockSchemaReader(t)
-			reader.On("ReadOnlyClass", "Foo").Return(tt.class)
 			authorizer := authMocks.NewMockAuthorizer()
 			if tt.authzErr != nil {
+				// a denied caller never reaches the schema lookup
 				authorizer.SetErr(tt.authzErr)
+			} else {
+				reader.On("ReadOnlyClass", "Foo").Return(tt.class)
 			}
 			s := &Service{
 				schemaManager: &schema.Manager{SchemaReader: reader},
@@ -176,9 +185,11 @@ func TestClassGetterWithAuthzFuncTenantScope(t *testing.T) {
 				require.NoError(t, err)
 				require.Same(t, tt.class, class)
 			}
-			require.Equal(t, []authMocks.AuthZReq{
-				{Principal: principal, Verb: authorization.READ, Resources: tt.wantResources},
-			}, authorizer.Calls())
+			var want []authMocks.AuthZReq
+			for _, resources := range tt.wantResources {
+				want = append(want, authMocks.AuthZReq{Principal: principal, Verb: authorization.READ, Resources: resources})
+			}
+			require.Equal(t, want, authorizer.Calls())
 		})
 	}
 }
