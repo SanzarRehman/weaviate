@@ -1262,6 +1262,10 @@ func (d *Compose) startCluster(ctx context.Context, size int, settings map[strin
 	settings["RAFT_INTERNAL_RPC_PORT"] = "8301"
 	settings["RAFT_JOIN"] = raft_join
 	settings["RAFT_BOOTSTRAP_EXPECT"] = strconv.Itoa(d.withWeaviateClusterSize)
+	if settings["RAFT_METADATA_ONLY_VOTERS"] == "true" {
+		// The first node is the only voter, the others hold the data.
+		settings["RAFT_JOIN"], settings["RAFT_BOOTSTRAP_EXPECT"] = Weaviate0, "1"
+	}
 
 	// first node
 	config1 := copySettings(settings)

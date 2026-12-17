@@ -13,6 +13,7 @@ package multi_node
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -81,6 +82,41 @@ func TestNodesMultiNode(t *testing.T) {
 			require.Len(t, node.Shards, 1)
 		}
 	})
+}
+
+// A metadata-only voter holds no shards, but forwards requests to the nodes that do.
+func TestNodesMetadataOnlyVoter(t *testing.T) {
+	ctx := context.Background()
+
+	compose, err := docker.New().
+		With3NodeCluster().
+		WithWeaviateEnv("RAFT_METADATA_ONLY_VOTERS", "true").
+		Start(ctx)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, compose.Terminate(ctx))
+	}()
+
+	for i := 1; i <= 3; i++ {
+		helper.SetupClient(compose.GetWeaviateNode(i).URI())
+		class := fmt.Sprintf("CreatedViaNode%d", i)
+		helper.CreateClass(t, &models.Class{
+			Class:          class,
+			Vectorizer:     "none",
+			ShardingConfig: map[string]any{"desiredCount": 2},
+		})
+		for range 10 {
+			require.NoError(t, helper.CreateObject(t, &models.Object{Class: class}))
+		}
+
+		for _, node := range getNodesPayload(t, verbosity.OutputVerbose, class).Nodes {
+			want := 1
+			if node.Name == docker.Weaviate0 {
+				want = 0
+			}
+			require.Len(t, node.Shards, want, node.Name)
+		}
+	}
 }
 
 func getNodesPayload(t *testing.T, verbosity string, class string) *models.NodesStatusResponse {
